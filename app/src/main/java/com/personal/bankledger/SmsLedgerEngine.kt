@@ -16,12 +16,18 @@ class SmsLedgerEngine(private val context: Context) {
     enum class TxType { CREDIT, DEBIT, CARD_PAYMENT_CONFIRM }
     enum class TxCategory { INCOME, EXPENSE, CARD_SPEND, TRANSFER, CARD_BILL }
 
+    data class AccountInfo(
+        val name: String,
+        val channel: Channel
+    )
+
     data class FilterOptions(
-        val includeMfs: Boolean = true,
-        val includeCards: Boolean = true
+        val disabledAccounts: Set<String> = emptySet(),
+        val excludedTxIds: Set<String> = emptySet()
     )
 
     data class SmsTx(
+        val txId: String,
         val account: String,
         val channel: Channel,
         val type: TxType,
@@ -31,7 +37,9 @@ class SmsLedgerEngine(private val context: Context) {
         val sender: String,
         val body: String,
         val isAddMoneyHint: Boolean = false,
-        var category: TxCategory = TxCategory.EXPENSE
+        var category: TxCategory = TxCategory.EXPENSE,
+        var spendTag: String = "অন্যান্য খরচ",
+        var isManualExcluded: Boolean = false
     )
 
     data class LedgerSummary(
@@ -50,10 +58,12 @@ class SmsLedgerEngine(private val context: Context) {
         val cardExpenseByAccount: Map<String, Double>,
         val mfsExpenseTotal: Double,
         val mfsExpenseByAccount: Map<String, Double>,
+        val expenseBySpendTag: Map<String, Double>,
         val closingTotal: Double,
         val closingByAccount: Map<String, Double>,
         val cardLimitsByAccount: Map<String, Double>,
         val transactions: List<SmsTx>,
+        val detectedAccounts: List<AccountInfo>,
         val reportText: String
     )
 
@@ -67,6 +77,10 @@ class SmsLedgerEngine(private val context: Context) {
         """(?:current\s+balance|avail(?:able)?\s*(?:bal(?:ance)?|limit)|bal(?:ance)?)\s*(?:is|:)?\s*(?:bdt|tk\.?|taka)?\s*([0-9,]+(?:\.[0-9]{1,2})?)""",
         RegexOption.IGNORE_CASE
     )
+    private val outstandingRegex = Regex(
+        """(?:principal\s+|loan\s+|total\s+)?outstanding(?:\s+(?:amount|balance|principal))?\s*(?:is|:)?\s*(?:bdt|tk\.?|taka)?\s*[0-9,]+(?:\.[0-9]{1,2})?""",
+        RegexOption.IGNORE_CASE
+    )
     private val currencyAmountRegex = Regex(
         """(?:bdt|tk\.?|taka)\s*:?\s*([0-9,]+(?:\.[0-9]{1,2})?)""",
         RegexOption.IGNORE_CASE
@@ -76,7 +90,7 @@ class SmsLedgerEngine(private val context: Context) {
         RegexOption.IGNORE_CASE
     )
     private val actionAmountRegex = Regex(
-        """(?:debited|credited|withdrawn|amount|purchase\s+txn|spent|paid)\s*(?:with|by|of|for|:)?\s*(?:bdt|tk\.?|taka)?\s*([0-9,]+(?:\.[0-9]{1,2})?)""",
+        """(?:debited|credited|withdrawn|deducted|amount|purchase\s+txn|spent)\s*(?:with|by|of|for|:)?\s*(?:bdt|tk\.?|taka)?\s*([0-9,]+(?:\.[0-9]{1,2})?)""",
         RegexOption.IGNORE_CASE
     )
     private val cardMaskRegex = Regex("""\bcard\s*(?:no\.?|ending|#|with)?\s*[*xX]+\d{2,4}""", RegexOption.IGNORE_CASE)
@@ -129,6 +143,34 @@ class SmsLedgerEngine(private val context: Context) {
         )
     }
 
+    fun buildCsv(summary: LedgerSummary): String {
+        val df = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        val sb = StringBuilder("\uFEFF") // UTF-8 BOM for Excel Bangla support
+        sb.append("Date,Account,Channel,Type,SpendCategory,Amount,Balance,Excluded,SMS\n")
+        for (tx in summary.transactions) {
+            val status = when (tx.category) {
+                TxCategory.INCOME -> "Income"
+                TxCategory.EXPENSE -> "Expense"
+                TxCategory.CARD_SPEND -> "Card Spend"
+                TxCategory.TRANSFER -> "Internal Transfer"
+                TxCategory.CARD_BILL -> "Card Bill Payment"
+            }
+            val cat = if (tx.category == TxCategory.EXPENSE || tx.category == TxCategory.CARD_SPEND) tx.spendTag else "-"
+            val bal = tx.balance?.let { String.format(Locale.US, "%.2f", it) } ?: ""
+            val cleanBody = tx.body.replace("\r", " ").replace("\n", " ").replace("\"", "\"\"")
+            sb.append("\"${df.format(Date(tx.timestamp))}\",")
+            sb.append("\"${tx.account}\",")
+            sb.append("\"${tx.channel.name}\",")
+            sb.append("\"$status\",")
+            sb.append("\"$cat\",")
+            sb.append("${String.format(Locale.US, "%.2f", tx.amount)},")
+            sb.append("$bal,")
+            sb.append("${if (tx.isManualExcluded) "YES" else "NO"},")
+            sb.append("\"$cleanBody\"\n")
+        }
+        return sb.toString()
+    }
+
     private fun buildSummaryForRange(
         startMs: Long,
         endMs: Long,
@@ -138,23 +180,32 @@ class SmsLedgerEngine(private val context: Context) {
         isMonthlyClosing: Boolean,
         newMonthLabel: String
     ): LedgerSummary {
-        val allSmsUpToEnd = queryAllFinancialSms(0L, endMs)
-        classifyTransactions(allSmsUpToEnd)
+        val nowMs = System.currentTimeMillis()
+        val fullInbox = queryAllFinancialSms(0L, maxOf(endMs, nowMs))
+        classifyTransactions(fullInbox)
 
-        val enabledSms = allSmsUpToEnd.filter { tx ->
-            when (tx.channel) {
-                Channel.BANK -> true
-                Channel.MFS -> options.includeMfs
-                Channel.CARD -> options.includeCards
-            }
+        // Discover all accounts across inbox for per-account Switches in Settings
+        val detectedAccounts = fullInbox
+            .map { AccountInfo(it.account, it.channel) }
+            .distinctBy { it.name }
+            .sortedWith(compareBy<AccountInfo> { it.channel.ordinal }.thenBy { it.name })
+
+        // Apply per-account enable/disable filter & manual exclusions
+        val activeSmsUpToEnd = fullInbox.filter { tx ->
+            tx.timestamp <= endMs && !options.disabledAccounts.contains(tx.account)
+        }
+        for (tx in activeSmsUpToEnd) {
+            tx.isManualExcluded = options.excludedTxIds.contains(tx.txId)
         }
 
-        val windowTx = enabledSms
+        val windowTx = activeSmsUpToEnd
             .filter { it.timestamp in startMs..endMs }
             .sortedByDescending { it.timestamp }
 
-        // Opening Balance (cash accounts only: BANK + MFS)
-        val cashAccounts = enabledSms
+        val countedWindowTx = windowTx.filter { !it.isManualExcluded }
+
+        // Opening & Closing Balances (Cash accounts only: BANK + MFS)
+        val cashAccounts = activeSmsUpToEnd
             .filter { it.channel != Channel.CARD && it.balance != null }
             .map { it.account }
             .distinct()
@@ -164,7 +215,7 @@ class SmsLedgerEngine(private val context: Context) {
         val closingMap = LinkedHashMap<String, Double>()
 
         for (acc in cashAccounts) {
-            val accList = enabledSms.filter { it.account == acc && it.channel != Channel.CARD && it.balance != null }
+            val accList = activeSmsUpToEnd.filter { it.account == acc && it.channel != Channel.CARD && it.balance != null }
             val beforeStart = accList.filter { it.timestamp < startMs }.maxByOrNull { it.timestamp }
             val openingBal = if (beforeStart != null) {
                 beforeStart.balance
@@ -184,35 +235,46 @@ class SmsLedgerEngine(private val context: Context) {
             if (latestUpToEnd != null) closingMap[acc] = latestUpToEnd
         }
 
-        // Card available limits (kept separate from cash)
+        // Credit Card Available Limits (enabled cards only, kept separate from cash)
         val cardLimits = LinkedHashMap<String, Double>()
-        if (options.includeCards) {
-            val cardAccounts = enabledSms
-                .filter { it.channel == Channel.CARD && it.balance != null }
-                .map { it.account }
-                .distinct()
-                .sorted()
-            for (cAcc in cardAccounts) {
-                val latest = enabledSms
-                    .filter { it.account == cAcc && it.channel == Channel.CARD && it.balance != null }
-                    .maxByOrNull { it.timestamp }?.balance
-                if (latest != null) cardLimits[cAcc] = latest
-            }
+        val cardAccounts = activeSmsUpToEnd
+            .filter { it.channel == Channel.CARD && it.balance != null }
+            .map { it.account }
+            .distinct()
+            .sorted()
+        for (cAcc in cardAccounts) {
+            val latest = activeSmsUpToEnd
+                .filter { it.account == cAcc && it.channel == Channel.CARD && it.balance != null }
+                .maxByOrNull { it.timestamp }?.balance
+            if (latest != null) cardLimits[cAcc] = latest
         }
 
-        // New Credits (excluding internal transfers)
-        val creditMap = groupSums(windowTx.filter { it.category == TxCategory.INCOME })
+        // New Credits (excluding internal transfers & manually excluded)
+        val creditMap = groupSumsByAccount(countedWindowTx.filter { it.category == TxCategory.INCOME })
         val totalNewCredit = creditMap.values.sum()
 
-        // Expenses by channel (transfers & card bill payments already excluded silently)
-        val bankExpMap = groupSums(windowTx.filter { it.channel == Channel.BANK && it.category == TxCategory.EXPENSE })
-        val cardExpMap = groupSums(windowTx.filter { it.channel == Channel.CARD && it.category == TxCategory.CARD_SPEND })
-        val mfsExpMap = groupSums(windowTx.filter { it.channel == Channel.MFS && it.category == TxCategory.EXPENSE })
+        // Expenses by channel
+        val bankExpList = countedWindowTx.filter { it.channel == Channel.BANK && it.category == TxCategory.EXPENSE }
+        val cardExpList = countedWindowTx.filter { it.channel == Channel.CARD && it.category == TxCategory.CARD_SPEND }
+        val mfsExpList = countedWindowTx.filter { it.channel == Channel.MFS && it.category == TxCategory.EXPENSE }
+
+        val bankExpMap = groupSumsByAccount(bankExpList)
+        val cardExpMap = groupSumsByAccount(cardExpList)
+        val mfsExpMap = groupSumsByAccount(mfsExpList)
 
         val bankExpTotal = bankExpMap.values.sum()
         val cardExpTotal = cardExpMap.values.sum()
         val mfsExpTotal = mfsExpMap.values.sum()
         val totalExpense = bankExpTotal + cardExpTotal + mfsExpTotal
+
+        // Expense by Auto Category Tag
+        val spendTagMap = LinkedHashMap<String, Double>()
+        for (tx in (bankExpList + cardExpList + mfsExpList)) {
+            spendTagMap[tx.spendTag] = (spendTagMap[tx.spendTag] ?: 0.0) + tx.amount
+        }
+        val sortedSpendTags = spendTagMap.entries
+            .sortedByDescending { it.value }
+            .associate { it.key to it.value }
 
         val openingTotal = openingMap.values.sum()
         val closingTotal = closingMap.values.sum()
@@ -254,10 +316,12 @@ class SmsLedgerEngine(private val context: Context) {
             cardExpenseByAccount = cardExpMap,
             mfsExpenseTotal = mfsExpTotal,
             mfsExpenseByAccount = mfsExpMap,
+            expenseBySpendTag = sortedSpendTags,
             closingTotal = closingTotal,
             closingByAccount = closingMap,
             cardLimitsByAccount = cardLimits,
             transactions = windowTx,
+            detectedAccounts = detectedAccounts,
             reportText = reportText
         )
     }
@@ -311,7 +375,7 @@ class SmsLedgerEngine(private val context: Context) {
         val balHeader = if (isMonthlyClosing) {
             "🚀 নতুন মাসের নগদ ব্যালেন্স ($newMonthLabel)"
         } else {
-            "🏦 ক্লোজিং নগদ ব্যালেন্স ($newMonthLabel)"
+            "🏦 বর্তমান নগদ ব্যালেন্স ($newMonthLabel)"
         }
         sb.append("\n$balHeader:\n")
         if (closingMap.isEmpty()) {
@@ -337,7 +401,7 @@ class SmsLedgerEngine(private val context: Context) {
         }
     }
 
-    private fun groupSums(list: List<SmsTx>): Map<String, Double> {
+    private fun groupSumsByAccount(list: List<SmsTx>): Map<String, Double> {
         val map = LinkedHashMap<String, Double>()
         for (tx in list) {
             map[tx.account] = (map[tx.account] ?: 0.0) + tx.amount
@@ -345,10 +409,9 @@ class SmsLedgerEngine(private val context: Context) {
         return map.entries.sortedByDescending { it.value }.associate { it.key to it.value }
     }
 
-    // ---- Silent Double-Count Prevention ----
+    // ---- Silent Double-Count Prevention & Spend Categorization ----
 
     private fun classifyTransactions(list: List<SmsTx>) {
-        // Default base classification
         for (tx in list) {
             tx.category = when {
                 tx.channel == Channel.CARD && tx.type == TxType.DEBIT -> TxCategory.CARD_SPEND
@@ -357,6 +420,7 @@ class SmsLedgerEngine(private val context: Context) {
                 tx.type == TxType.CREDIT -> TxCategory.INCOME
                 else -> TxCategory.EXPENSE
             }
+            tx.spendTag = detectSpendCategory(tx)
         }
 
         // Layer 1: Direct credit card bill payment keywords on BANK/MFS debits
@@ -415,7 +479,26 @@ class SmsLedgerEngine(private val context: Context) {
         }
     }
 
-    // ---- Universal SMS Inbox Query & Parser ----
+    private fun detectSpendCategory(tx: SmsTx): String {
+        val b = tx.body.lowercase(Locale.ROOT)
+        return when {
+            b.contains("loan") || b.contains("emi") || b.contains("interest") ||
+                b.contains("installment") || b.contains("redemption") -> "লোন ও কিস্তি"
+            b.contains("atm") || b.contains("cash out") || b.contains("cash-out") ||
+                b.contains("withdrawn") -> "এটিএম / ক্যাশ আউট"
+            b.contains("rechar") || b.contains("bill") || b.contains("desco") ||
+                b.contains("dpdc") || b.contains("wasa") || b.contains("titas") ||
+                b.contains("utility") || b.contains("electricity") || b.contains("gas") ||
+                b.contains("internet") -> "রিচার্জ ও ইউটিলিটি"
+            tx.channel == Channel.CARD || b.contains("pos") || b.contains("purchase") ||
+                b.contains("merchant") || b.contains("payment") -> "কার্ড ও শপিং"
+            b.contains("send money") || b.contains("npsb") || b.contains("beftn") ||
+                b.contains("rtgs") || b.contains("transfer") -> "ফান্ড ট্রান্সফার"
+            else -> "সাধারণ খরচ"
+        }
+    }
+
+    // ---- Universal SMS Inbox Query & Loan-Safe Parser ----
 
     private fun queryAllFinancialSms(fromMs: Long, toMs: Long): List<SmsTx> {
         val results = mutableListOf<SmsTx>()
@@ -454,8 +537,7 @@ class SmsLedgerEngine(private val context: Context) {
     private fun isPersonalMobileNumber(sender: String): Boolean {
         val digits = sender.filter { it.isDigit() }
         if (digits.length < 10) return false
-        val hasAlpha = sender.any { it.isLetter() }
-        if (hasAlpha) return false
+        if (sender.any { it.isLetter() }) return false
         return digits.startsWith("01") || digits.startsWith("8801")
     }
 
@@ -463,19 +545,28 @@ class SmsLedgerEngine(private val context: Context) {
         val lower = body.lowercase(Locale.ROOT)
         val senderUpper = sender.uppercase(Locale.ROOT)
 
-        // Ignore OTPs, promos, failed/declined alerts, and bill statements
+        // Strict ignore: OTPs, promos, failures, statements, AND Loan Outstanding / EMI confirmation notices
         val ignoreWords = listOf(
             "otp", "one time password", "verification code", "security code",
             "declined", "failed", "unsuccessful", "insufficient", "login", "logged in",
             "cashback offer", "promo", "discount", "apply now", "emi offer",
             "minimum due", "statement is ready", "e-statement", "due date",
-            "last date of payment", "pin reset", "requested for", "invalid pin"
+            "last date of payment", "pin reset", "requested for", "invalid pin",
+            "emi/overdue", "emi due", "installment due", "total due", "overdue amount",
+            "loan status", "next installment", "repayment schedule", "has been paid successfully"
         )
         if (ignoreWords.any { lower.contains(it) }) return null
 
+        // Block any loan outstanding notice that is not an explicit account debit
+        val hasExplicitDebit = lower.contains("debited") || lower.contains("withdrawn") || lower.contains("deducted")
+        if ((lower.contains("principal outstanding") || lower.contains("loan outstanding") ||
+                lower.contains("outstanding is") || lower.contains("outstanding balance")) && !hasExplicitDebit
+        ) {
+            return null
+        }
+
         val (accountName, channel) = identifyAccountAndChannel(senderUpper, lower) ?: return null
 
-        // Determine transaction direction
         val isAddMoney = lower.contains("add money") || lower.contains("bank to bkash") ||
             lower.contains("card to bkash") || lower.contains("bank to nagad") ||
             lower.contains("card to nagad")
@@ -512,10 +603,9 @@ class SmsLedgerEngine(private val context: Context) {
                 }
             }
             else -> {
-                val bankCredit = lower.contains("credited") || lower.contains("deposited") ||
-                    lower.contains("received")
-                val bankDebit = lower.contains("debited") || lower.contains("withdrawn") ||
-                    lower.contains("paid") || lower.contains("transferred from")
+                // Bank account: require explicit debit/credit wording (avoid bare "paid" matching notices)
+                val bankCredit = lower.contains("credited") || lower.contains("deposited")
+                val bankDebit = hasExplicitDebit || lower.contains("transferred from")
                 when {
                     bankCredit && !bankDebit -> TxType.CREDIT
                     bankDebit && !bankCredit -> TxType.DEBIT
@@ -524,20 +614,24 @@ class SmsLedgerEngine(private val context: Context) {
             }
         }
 
-        // Extract balance first and remove it from body so amount parser doesn't pick balance
+        // Remove Balance and any Loan Outstanding segments before extracting transaction amount
         val balMatch = balanceRegex.find(body)
         val balance = balMatch?.groupValues?.get(1)?.let { parseAmount(it) }
-        val bodyWithoutBal = if (balMatch != null) body.removeRange(balMatch.range) else body
+        var cleanForAmount = if (balMatch != null) body.removeRange(balMatch.range) else body
+        cleanForAmount = outstandingRegex.replace(cleanForAmount, " ")
 
-        val amtStr = currencyAmountRegex.find(bodyWithoutBal)?.groupValues?.get(1)
-            ?: trailingCurrencyRegex.find(bodyWithoutBal)?.groupValues?.get(1)
-            ?: actionAmountRegex.find(bodyWithoutBal)?.groupValues?.get(1)
+        val amtStr = currencyAmountRegex.find(cleanForAmount)?.groupValues?.get(1)
+            ?: trailingCurrencyRegex.find(cleanForAmount)?.groupValues?.get(1)
+            ?: actionAmountRegex.find(cleanForAmount)?.groupValues?.get(1)
             ?: return null
 
         val amount = parseAmount(amtStr) ?: return null
         if (amount <= 0.0) return null
 
+        val txId = "${ts}_${senderUpper.hashCode()}_${(amount * 100).toLong()}"
+
         return SmsTx(
+            txId = txId,
             account = accountName,
             channel = channel,
             type = type,
@@ -551,7 +645,6 @@ class SmsLedgerEngine(private val context: Context) {
     }
 
     private fun identifyAccountAndChannel(senderUpper: String, bodyLower: String): Pair<String, Channel>? {
-        // 1. MFS detection
         val mfsMap = listOf(
             Pair(listOf("BKASH", "B-KASH"), "bKash"),
             Pair(listOf("NAGAD"), "Nagad"),
@@ -563,12 +656,9 @@ class SmsLedgerEngine(private val context: Context) {
             Pair(listOf("OKWALLET", "OK WALLET"), "OK Wallet")
         )
         for ((keys, label) in mfsMap) {
-            if (keys.any { senderUpper.contains(it) }) {
-                return Pair(label, Channel.MFS)
-            }
+            if (keys.any { senderUpper.contains(it) }) return Pair(label, Channel.MFS)
         }
 
-        // 2. Credit Card detection (explicit card alert vs bank account debit)
         val isCardAlert = bodyLower.contains("ebl cards") ||
             bodyLower.contains("credit card") ||
             bodyLower.contains("purchase txn") ||
@@ -586,19 +676,14 @@ class SmsLedgerEngine(private val context: Context) {
             return Pair(cardLabel, Channel.CARD)
         }
 
-        // 3. Known Banks
-        if (normalizedBank != null) {
-            return Pair(normalizedBank, Channel.BANK)
-        }
+        if (normalizedBank != null) return Pair(normalizedBank, Channel.BANK)
 
-        // 4. Universal fallback for ANY other bank (must look clearly financial)
         val hasCurrency = bodyLower.contains("bdt") || bodyLower.contains("tk") || bodyLower.contains("taka")
         val hasBankWords = bodyLower.contains("debited") || bodyLower.contains("credited") ||
             bodyLower.contains("withdrawn") || bankAccMaskRegex.containsMatchIn(bodyLower)
         if (hasCurrency && hasBankWords) {
             return Pair(cleanSender(senderUpper), Channel.BANK)
         }
-
         return null
     }
 
