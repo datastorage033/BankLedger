@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -18,16 +20,54 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Prepare Persistent Signing Keystore
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > app/release.jks
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+          else
+            keytool -genkeypair -v -keystore app/release.jks -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias bankledger -storepass bankledger2026 -keypass bankledger2026 \
+              -dname "CN=BankLedger, OU=Personal, O=Personal, L=Dhaka, S=Dhaka, C=BD"
+            base64 -w 0 app/release.jks > KEYSTORE_B64.txt
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Build Signed Release APK
+        run: |
+          VC=$((100 + ${{ github.run_number }}))
+          gradle assembleRelease -PappVersionCode=$VC --no-daemon
 
-      - name: Upload APK
+      - name: Upload Signed APK
         uses: actions/upload-artifact@v4
         with:
           name: BankLedger-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload One-Time Keystore Backup (Only if KEYSTORE_B64 secret not set)
+        if: steps.keystore.outputs.generated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Keystore-OneTime-Setup
+          path: KEYSTORE_B64.txt
+          retention-days: 3
+
+      - name: Publish GitHub Release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v2.0.${{ github.run_number }}"
+          cp app/build/outputs/apk/release/app-release.apk "BankLedger-${TAG}.apk"
+          gh release create "$TAG" "BankLedger-${TAG}.apk" \
+            --title "BankLedger ${TAG}" \
+            --notes "Signed release build #${{ github.run_number }} — supports in-place update without uninstall."
