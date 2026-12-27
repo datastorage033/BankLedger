@@ -25,6 +25,13 @@ class ReportWorker(
     params: WorkerParameters
 ) : Worker(context, params) {
 
+    data class UpdateCheckResult(
+        val status: String, // UP_TO_DATE, UPDATE_AVAILABLE, PRIVATE_OR_EMPTY, ERROR
+        val message: String,
+        val latestTag: String? = null,
+        val downloadUrl: String? = null
+    )
+
     companion object {
         private const val WORK_NAME = "bank_ledger_monthly_work"
         const val PREFS_NAME = "bank_ledger_prefs"
@@ -57,8 +64,7 @@ class ReportWorker(
             }
 
             return try {
-                val base = "https" + "://api.telegram.org/bot"
-                val url = URL("$base$cleanToken/sendMessage")
+                val url = URL("https://api.telegram.org/bot$cleanToken/sendMessage")
                 val payload = JSONObject()
                     .put("chat_id", cleanChatId)
                     .put("text", text)
@@ -93,6 +99,74 @@ class ReportWorker(
                 Pair(false, "নেটওয়ার্ক এরর: ${e.message ?: "অজানা সমস্যা"}")
             }
         }
+
+        fun checkLatestGitHubRelease(repo: String, currentVersionCode: Int, currentVersionName: String): UpdateCheckResult {
+            val cleanRepo = repo.trim().removePrefix("https://github.com/").trim('/')
+            if (!cleanRepo.contains("/")) {
+                return UpdateCheckResult("ERROR", "সঠিক GitHub Repo (username/repo) দিন।")
+            }
+
+            return try {
+                val url = URL("https://api.github.com/repos/$cleanRepo/releases/latest")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10000
+                    readTimeout = 12000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "BankLedger-Android")
+                }
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                conn.disconnect()
+
+                if (code == 404 || code == 401 || code == 403) {
+                    return UpdateCheckResult(
+                        "PRIVATE_OR_EMPTY",
+                        "অটো-চেক বন্ধ (রিপো Private থাকলে বা Release না থাকলে Public করার পর লাইভ স্ট্যাটাস দেখাবে)।"
+                    )
+                }
+                if (code !in 200..299) {
+                    return UpdateCheckResult("ERROR", "আপডেট যাচাই ব্যর্থ (HTTP $code)।")
+                }
+
+                val json = JSONObject(body)
+                val tag = json.optString("tag_name", "").trim()
+                val htmlUrl = json.optString("html_url", "https://github.com/$cleanRepo/releases")
+
+                var apkUrl: String? = null
+                val assets = json.optJSONArray("assets")
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val a = assets.optJSONObject(i) ?: continue
+                        val name = a.optString("name", "")
+                        if (name.endsWith(".apk", ignoreCase = true)) {
+                            apkUrl = a.optString("browser_download_url", "")
+                            break
+                        }
+                    }
+                }
+
+                val remoteBuild = tag.substringAfterLast('.', "").filter { it.isDigit() }.toIntOrNull() ?: 0
+                if (remoteBuild > currentVersionCode) {
+                    UpdateCheckResult(
+                        status = "UPDATE_AVAILABLE",
+                        message = "🔔 নতুন আপডেট এসেছে: $tag — ওপরের বাটনে ট্যাপ করে আপডেট করুন।",
+                        latestTag = tag,
+                        downloadUrl = apkUrl?.ifBlank { htmlUrl } ?: htmlUrl
+                    )
+                } else {
+                    UpdateCheckResult(
+                        status = "UP_TO_DATE",
+                        message = "✅ আপনি সর্বশেষ আপডেটেই আছেন (v$currentVersionName • Build $currentVersionCode)",
+                        latestTag = tag,
+                        downloadUrl = htmlUrl
+                    )
+                }
+            } catch (_: Exception) {
+                UpdateCheckResult("ERROR", "ইন্টারনেট সংযোগ না থাকায় আপডেট যাচাই করা যায়নি।")
+            }
+        }
     }
 
     override fun doWork(): Result {
@@ -115,14 +189,13 @@ class ReportWorker(
         val day = now.get(Calendar.DAY_OF_MONTH)
         val hour = now.get(Calendar.HOUR_OF_DAY)
 
-        // 1st of month (9 AM onward; catch-up window up to 3rd if phone was offline)
         if ((day == 1 && hour >= 9) || day in 2..3) {
-            val key = "sent_monthly_v2_${year}_${month}"
+            val key = "sent_monthly_v21_${year}_${month}"
             if (!prefs.getBoolean(key, false)) {
-                val options = SmsLedgerEngine.FilterOptions(
-                    includeMfs = prefs.getBoolean("include_mfs", true),
-                    includeCards = prefs.getBoolean("include_cards", true)
-                )
+                val disabledAccounts = HashSet(prefs.getStringSet("disabled_accounts", emptySet()) ?: emptySet())
+                val excludedTxIds = HashSet(prefs.getStringSet("excluded_tx_ids", emptySet()) ?: emptySet())
+                val options = SmsLedgerEngine.FilterOptions(disabledAccounts, excludedTxIds)
+
                 val engine = SmsLedgerEngine(applicationContext)
                 val summary = engine.buildPreviousMonthSummary(options, now)
                 val stamp = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US).format(Date())
