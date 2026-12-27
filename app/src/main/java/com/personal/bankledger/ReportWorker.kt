@@ -26,8 +26,8 @@ class ReportWorker(
 ) : Worker(context, params) {
 
     companion object {
-        private const val WORK_NAME = "bank_ledger_schedule_work"
-        private const val PREFS_NAME = "bank_ledger_prefs"
+        private const val WORK_NAME = "bank_ledger_monthly_work"
+        const val PREFS_NAME = "bank_ledger_prefs"
 
         fun schedule(context: Context) {
             val constraints = Constraints.Builder()
@@ -53,7 +53,7 @@ class ReportWorker(
             val cleanToken = token.trim()
             val cleanChatId = chatId.trim()
             if (cleanToken.isEmpty() || cleanChatId.isEmpty()) {
-                return Pair(false, "Bot Token বা Chat ID দেওয়া নেই।")
+                return Pair(false, "সেটিংস ট্যাবে Telegram Bot Token ও Chat ID দেওয়া নেই।")
             }
 
             return try {
@@ -97,7 +97,7 @@ class ReportWorker(
 
     override fun doWork(): Result {
         val prefs = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean("auto_enabled", true)) return Result.success()
+        if (!prefs.getBoolean("telegram_auto_enabled", false)) return Result.success()
 
         val hasSmsPerm = ContextCompat.checkSelfPermission(
             applicationContext,
@@ -115,40 +115,28 @@ class ReportWorker(
         val day = now.get(Calendar.DAY_OF_MONTH)
         val hour = now.get(Calendar.HOUR_OF_DAY)
 
-        val engine = SmsLedgerEngine(applicationContext)
-        val stamp = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US).format(Date())
-
-        // 1st of month (9 AM onward; catch-up window up to 3rd if offline)
+        // 1st of month (9 AM onward; catch-up window up to 3rd if phone was offline)
         if ((day == 1 && hour >= 9) || day in 2..3) {
-            val key = "sent_monthly_${year}_${month}"
+            val key = "sent_monthly_v2_${year}_${month}"
             if (!prefs.getBoolean(key, false)) {
-                val report = engine.buildMonthlyClosingReport(now)
-                val (ok, msg) = sendTelegramMessage(token, chatId, report.text)
-                if (ok) {
-                    prefs.edit()
-                        .putBoolean(key, true)
-                        .putString("last_sent_info", "১ তারিখের রিপোর্ট পাঠানো হয়েছে: $stamp")
-                        .apply()
-                } else {
-                    prefs.edit().putString("last_sent_info", "ব্যর্থ ($stamp): $msg").apply()
-                    return Result.retry()
-                }
-            }
-        }
+                val options = SmsLedgerEngine.FilterOptions(
+                    includeMfs = prefs.getBoolean("include_mfs", true),
+                    includeCards = prefs.getBoolean("include_cards", true)
+                )
+                val engine = SmsLedgerEngine(applicationContext)
+                val summary = engine.buildPreviousMonthSummary(options, now)
+                val stamp = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US).format(Date())
 
-        // 20th of month (8 PM onward; catch-up window up to 22nd if offline)
-        if ((day == 20 && hour >= 20) || day in 21..22) {
-            val key = "sent_mid_${year}_${month}"
-            if (!prefs.getBoolean(key, false)) {
-                val report = engine.buildMidMonthReport(now)
-                val (ok, msg) = sendTelegramMessage(token, chatId, report.text)
+                val (ok, msg) = sendTelegramMessage(token, chatId, summary.reportText)
                 if (ok) {
                     prefs.edit()
                         .putBoolean(key, true)
-                        .putString("last_sent_info", "২০ তারিখের রিপোর্ট পাঠানো হয়েছে: $stamp")
+                        .putString("last_sent_info", "১ তারিখের অটো রিপোর্ট পাঠানো হয়েছে: $stamp")
                         .apply()
                 } else {
-                    prefs.edit().putString("last_sent_info", "ব্যর্থ ($stamp): $msg").apply()
+                    prefs.edit()
+                        .putString("last_sent_info", "পাঠানো ব্যর্থ ($stamp): $msg")
+                        .apply()
                     return Result.retry()
                 }
             }
