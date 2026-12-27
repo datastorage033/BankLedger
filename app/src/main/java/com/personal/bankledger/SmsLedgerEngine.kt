@@ -498,7 +498,7 @@ class SmsLedgerEngine(private val context: Context) {
         }
     }
 
-    // ---- Universal SMS Inbox Query & Loan-Safe Parser ----
+    // ---- Universal SMS Inbox Query & Loan/Reminder-Safe Parser ----
 
     private fun queryAllFinancialSms(fromMs: Long, toMs: Long): List<SmsTx> {
         val results = mutableListOf<SmsTx>()
@@ -545,7 +545,7 @@ class SmsLedgerEngine(private val context: Context) {
         val lower = body.lowercase(Locale.ROOT)
         val senderUpper = sender.uppercase(Locale.ROOT)
 
-        // Strict ignore: OTPs, promos, failures, statements, AND Loan Outstanding / EMI confirmation notices
+        // Strict ignore: OTPs, promos, failures, statements, Loan Outstanding & EMI reminders
         val ignoreWords = listOf(
             "otp", "one time password", "verification code", "security code",
             "declined", "failed", "unsuccessful", "insufficient", "login", "logged in",
@@ -553,7 +553,10 @@ class SmsLedgerEngine(private val context: Context) {
             "minimum due", "statement is ready", "e-statement", "due date",
             "last date of payment", "pin reset", "requested for", "invalid pin",
             "emi/overdue", "emi due", "installment due", "total due", "overdue amount",
-            "loan status", "next installment", "repayment schedule", "has been paid successfully"
+            "loan status", "next installment", "repayment schedule", "has been paid successfully",
+            "please deposit", "kindly deposit", "please pay", "kindly pay",
+            "kindly ignore", "ignore if already", "if already deposited", "if already paid",
+            "please ensure", "keep sufficient", "reminder", "loan emi of"
         )
         if (ignoreWords.any { lower.contains(it) }) return null
 
@@ -603,8 +606,11 @@ class SmsLedgerEngine(private val context: Context) {
                 }
             }
             else -> {
-                // Bank account: require explicit debit/credit wording (avoid bare "paid" matching notices)
-                val bankCredit = lower.contains("credited") || lower.contains("deposited")
+                // Bank account: require explicit debit/credit wording (avoid bare "deposited" in reminders)
+                val bankCredit = lower.contains("credited") ||
+                    lower.contains("has been deposited") ||
+                    lower.contains("is deposited") ||
+                    lower.contains("cash deposit of")
                 val bankDebit = hasExplicitDebit || lower.contains("transferred from")
                 when {
                     bankCredit && !bankDebit -> TxType.CREDIT
