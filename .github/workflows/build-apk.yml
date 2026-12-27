@@ -53,7 +53,7 @@ jobs:
           name: BankLedger-APK
           path: app/build/outputs/apk/release/app-release.apk
 
-      - name: Upload One-Time Keystore Backup (Only if KEYSTORE_B64 secret not set)
+      - name: Upload One-Time Keystore Backup
         if: steps.keystore.outputs.generated == 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -66,8 +66,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v2.0.${{ github.run_number }}"
+          VC=$((100 + ${{ github.run_number }}))
+          TAG="v2.1.${VC}"
           cp app/build/outputs/apk/release/app-release.apk "BankLedger-${TAG}.apk"
           gh release create "$TAG" "BankLedger-${TAG}.apk" \
             --title "BankLedger ${TAG}" \
-            --notes "Signed release build #${{ github.run_number }} — supports in-place update without uninstall."
+            --notes "BankLedger v2.1 (Build ${VC}) — 4-tab UI, loan outstanding fix, per-account switches, budget bar, privacy mode & CSV export."
