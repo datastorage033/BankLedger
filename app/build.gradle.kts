@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val dynamicVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 2
+val dynamicVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 101
 
 android {
     namespace = "com.personal.bankledger"
@@ -14,7 +14,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = dynamicVersionCode
-        versionName = "2.0"
+        versionName = "2.1"
     }
 
     buildFeatures {
