@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val dynamicVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 2
+
 android {
     namespace = "com.personal.bankledger"
     compileSdk = 34
@@ -11,8 +13,34 @@ android {
         applicationId = "com.personal.bankledger"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = dynamicVersionCode
+        versionName = "2.0"
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    signingConfigs {
+        create("persistent") {
+            val ks = file("release.jks")
+            if (ks.exists()) {
+                storeFile = ks
+                storePassword = System.getenv("KEYSTORE_PASS") ?: "bankledger2026"
+                keyAlias = "bankledger"
+                keyPassword = System.getenv("KEYSTORE_PASS") ?: "bankledger2026"
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            val ks = file("release.jks")
+            if (ks.exists()) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
+        }
     }
 
     compileOptions {
